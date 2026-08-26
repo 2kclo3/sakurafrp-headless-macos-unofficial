@@ -1,0 +1,475 @@
+#!/bin/bash
+
+set -euo pipefail
+
+LABEL="com.natfrp.service.headless"
+RESCUE_LABEL="com.sakurafrp.daemon"
+RESCUE_PLIST="/Library/LaunchDaemons/com.sakurafrp.daemon.plist"
+LEGACY_BIN="/usr/local/bin/natfrpc"
+LEGACY_LOG="/var/log/natfrp.log"
+INSTALL_ROOT="/Library/Application Support/SakuraFrpHeadless"
+INSTALLED_APP="$INSTALL_ROOT/natfrp-service.app"
+INSTALLED_BIN="$INSTALLED_APP/Contents/MacOS/natfrp-service"
+RUNTIME_ROOT="/Library/NatFrp"
+RUNTIME_USER_HOME="$RUNTIME_ROOT/UserHome"
+RUNTIME_HOME="$RUNTIME_USER_HOME/Library/Containers/com.natfrp.launcher/Data"
+RUNTIME_GROUP_ROOT="$RUNTIME_USER_HOME/Library/Group Containers/com.natfrp"
+RUNTIME_GROUP_CACHE="$RUNTIME_GROUP_ROOT/Library/Caches"
+RUNTIME_CONFIG_ROOT="$RUNTIME_HOME/Library/Application Support/natfrp-service"
+RUNTIME_CONFIG_PATH="$RUNTIME_CONFIG_ROOT/config.json"
+LEGACY_RUNTIME_CONFIG_PATH="$INSTALL_ROOT/config/config.json"
+PREVIOUS_RUNTIME_CONFIG_PATH="$INSTALL_ROOT/UserHome/Library/Containers/com.natfrp.launcher/Data/Library/Application Support/natfrp-service/config.json"
+PLIST_PATH="/Library/LaunchDaemons/$LABEL.plist"
+LOG_ROOT="/Library/Logs/SakuraFrpHeadless"
+LOG_PATH="$LOG_ROOT/natfrp-service.log"
+EXPECTED_BUNDLE_ID="com.natfrp.launcher"
+EXPECTED_TEAM_ID="C78T4CMK47"
+PINNED_ARM64_SERVICE_VERSION="3.1.8"
+PINNED_ARM64_SERVICE_SHA256="6092c8b3e7f936d508b2799b71228508c98a3e9e2e7560282651f2dee6b13f19"
+PINNED_ARM64_FRPC_SHA256="c3095b375b5369f79ca7823867283ecd8f48448c5e7b20b66a9fd3eeaee46230"
+SOURCE_LAUNCHER="${SAKURAFRP_APP:-/Applications/SakuraLauncher.app}"
+SOURCE_APP="$SOURCE_LAUNCHER/Contents/MacOS/natfrp-service.app"
+
+say() {
+  printf '%s\n' "$*"
+}
+
+fail() {
+  printf '错误：%s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+用法：sakurafrp-headless <command>
+
+命令：
+  doctor      只读检查官方核心、配置、救援链路和实验服务
+  render-plist 输出将要安装的 LaunchDaemon plist，便于审计
+  install     安装实验服务，但不启动
+  repair      停止并修复已安装副本的 daemon 沙箱兼容性
+  sync-config 从已退出的官方启动器同步配置，服务保持停止
+  retire-legacy 停用并可恢复地归档旧 natfrpc 救援链路
+  start       启动已安装的实验服务
+  stop        停止实验服务
+  status      查看实验服务状态
+  logs        跟踪实验服务日志
+  uninstall   停止并可恢复地移走实验服务文件
+
+可选环境变量：
+  SAKURAFRP_APP=/Applications/SakuraLauncher.app
+  SAKURAFRP_USER=<普通用户名>
+EOF
+}
+
+require_macos() {
+  [ "$(uname -s)" = "Darwin" ] || fail "本工具只能在 macOS 上运行"
+}
+
+require_root() {
+  [ "$(id -u)" -eq 0 ] || fail "此命令需要 sudo"
+}
+
+resolve_target_user() {
+  local candidate
+  candidate="${SAKURAFRP_USER:-${SUDO_USER:-}}"
+  if [ -z "$candidate" ] || [ "$candidate" = "root" ]; then
+    candidate="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+  fi
+  [ -n "$candidate" ] || fail "无法确定要运行核心服务的普通用户；请设置 SAKURAFRP_USER"
+  [ "$candidate" != "root" ] || fail "核心服务不能以 root 用户运行"
+  id "$candidate" >/dev/null 2>&1 || fail "用户不存在：$candidate"
+  TARGET_USER="$candidate"
+  TARGET_UID="$(id -u "$TARGET_USER")"
+  [ "$TARGET_UID" -ge 500 ] || fail "拒绝使用系统账户运行核心服务：$TARGET_USER"
+  TARGET_GROUP="$(id -gn "$TARGET_USER")"
+  TARGET_HOME="$(/usr/bin/dscacheutil -q user -a name "$TARGET_USER" 2>/dev/null | /usr/bin/awk -F ': ' '$1 == "dir" { print $2; exit }')"
+  if [ -z "$TARGET_HOME" ]; then
+    TARGET_HOME="$(/usr/bin/dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/sed 's/^NFSHomeDirectory: //' || true)"
+  fi
+  [ -d "$TARGET_HOME" ] || fail "用户主目录不存在：$TARGET_HOME"
+  CONFIG_ROOT="$TARGET_HOME/Library/Containers/com.natfrp.launcher/Data/Library/Application Support/natfrp-service"
+  CONFIG_PATH="$CONFIG_ROOT/config.json"
+}
+
+plist_value() {
+  local key="$1"
+  local plist="$2"
+  /usr/bin/plutil -extract "$key" raw -o - "$plist" 2>/dev/null || true
+}
+
+sha256_file() {
+  /usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}'
+}
+
+verify_service_integrity() {
+  local app="$1"
+  if /usr/bin/codesign --verify --deep --strict "$app" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local info version service_hash frpc_hash
+  info="$app/Contents/Info.plist"
+  version="$(plist_value CFBundleShortVersionString "$info")"
+  if [ "$(uname -m)" != "arm64" ] || [ "$version" != "$PINNED_ARM64_SERVICE_VERSION" ]; then
+    return 1
+  fi
+  service_hash="$(sha256_file "$app/Contents/MacOS/natfrp-service")"
+  frpc_hash="$(sha256_file "$app/Contents/MacOS/frpc")"
+  [ "$service_hash" = "$PINNED_ARM64_SERVICE_SHA256" ] &&
+    [ "$frpc_hash" = "$PINNED_ARM64_FRPC_SHA256" ]
+}
+
+prepare_daemon_copy() {
+  local app="$1"
+  # The vendor's macOS core is an app-sandboxed GUI helper. Apple documents
+  # that App Sandbox is not appropriate for LaunchDaemons. Verify the exact
+  # vendor payload first, then ad-hoc sign only our private extracted copy so
+  # it can remain a non-root daemon without entering secinit's app sandbox.
+  verify_service_integrity "$app" || fail "无头核心在本机签名前未通过官方签名或固定哈希验证"
+  /usr/bin/xattr -cr "$app"
+  /usr/bin/codesign --force --deep --sign - "$app" >/dev/null
+  /usr/bin/codesign --verify --deep --strict "$app" >/dev/null 2>&1 || fail "无头核心本机签名验证失败"
+  if /usr/bin/codesign -d --entitlements :- "$app" 2>&1 | /usr/bin/grep -q 'com.apple.security.app-sandbox'; then
+    fail "无头核心仍带有 App Sandbox 权限，拒绝作为 LaunchDaemon 启动"
+  fi
+}
+
+official_gui_or_core_running() {
+  launchctl print "gui/$TARGET_UID" 2>/dev/null |
+    /usr/bin/grep -Eq 'application\.com\.natfrp\.launcher(\.ui)?\.'
+}
+
+validate_source_app() {
+  [ -d "$SOURCE_APP" ] || fail "未找到官方核心服务：$SOURCE_APP；请先安装 SakuraLauncher 3.2.0 或更高版本"
+  local info executable bundle_id team_id
+  info="$SOURCE_APP/Contents/Info.plist"
+  [ -f "$info" ] || fail "核心服务缺少 Info.plist"
+  executable="$(plist_value CFBundleExecutable "$info")"
+  bundle_id="$(plist_value CFBundleIdentifier "$info")"
+  [ "$executable" = "natfrp-service" ] || fail "核心可执行文件名称异常：$executable"
+  [ "$bundle_id" = "$EXPECTED_BUNDLE_ID" ] || fail "核心 Bundle ID 异常：$bundle_id"
+  [ -x "$SOURCE_APP/Contents/MacOS/$executable" ] || fail "核心可执行文件不存在或不可执行"
+  verify_service_integrity "$SOURCE_APP" || fail "官方核心服务签名及固定哈希验证均失败"
+  team_id="$(/usr/bin/codesign -dv --verbose=4 "$SOURCE_APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  [ "$team_id" = "$EXPECTED_TEAM_ID" ] || fail "签名 Team ID 异常：$team_id"
+}
+
+json_field_is_set() {
+  local key="$1"
+  /usr/bin/jq -e --arg key "$key" \
+    'has($key) and .[$key] != null and .[$key] != ""' \
+    "$CONFIG_PATH" >/dev/null 2>&1
+}
+
+rescue_tunnel_id() {
+  local argument
+  [ -f "$RESCUE_PLIST" ] || return 0
+  argument="$(plist_value ProgramArguments.2 "$RESCUE_PLIST")"
+  case "$argument" in
+    *:[0-9]*) printf '%s\n' "${argument##*:}" ;;
+  esac
+}
+
+config_contains_tunnel() {
+  local tunnel_id="$1"
+  [ -n "$tunnel_id" ] || return 1
+  /usr/bin/jq -e --arg tunnel_id "$tunnel_id" \
+    '(.auto_start_tunnels // []) | map(tostring) | index($tunnel_id) != null' \
+    "$CONFIG_PATH" >/dev/null 2>&1
+}
+
+check_config() {
+  [ -f "$CONFIG_PATH" ] || fail "未找到配置：$CONFIG_PATH；请先用官方 GUI 完成一次初始化和 Remote V2 配置"
+  [ -x /usr/bin/jq ] || fail "系统缺少 JSON 校验工具 /usr/bin/jq"
+  /usr/bin/jq -e 'type == "object"' "$CONFIG_PATH" >/dev/null 2>&1 || fail "无法读取 config.json 或其 JSON 格式无效；请确认终端拥有 SakuraLauncher 数据访问权限"
+  local owner mode
+  owner="$(stat -f '%Su' "$CONFIG_PATH")"
+  mode="$(stat -f '%Lp' "$CONFIG_PATH")"
+  [ "$owner" = "$TARGET_USER" ] || fail "config.json 所有者应为 $TARGET_USER，当前为 $owner"
+  [ "$mode" = "600" ] || fail "config.json 权限应为 600，当前为 $mode"
+  json_field_is_set token || fail "config.json 中 token 未设置"
+  /usr/bin/jq -e '.remote_management == true' "$CONFIG_PATH" >/dev/null 2>&1 || fail "Remote Management V2 尚未启用"
+  json_field_is_set remote_management_key || fail "remote_management_key 未设置"
+  local rescue_id
+  rescue_id="$(rescue_tunnel_id)"
+  if [ -n "$rescue_id" ] && config_contains_tunnel "$rescue_id"; then
+    fail "核心服务的自动启动列表包含 SSH 救援隧道；请先从 auto_start_tunnels 中移除该隧道"
+  fi
+}
+
+doctor() {
+  resolve_target_user
+  say "运行用户：$TARGET_USER (uid $TARGET_UID)"
+  if launchctl print "system/$RESCUE_LABEL" >/dev/null 2>&1; then
+    say "SSH 救援链路：运行中（不会被本工具修改）"
+  elif [ -f "$RESCUE_PLIST" ]; then
+    say "SSH 救援链路：plist 存在，但当前未运行"
+  else
+    say "SSH 救援链路：未找到"
+  fi
+  if (validate_source_app) 2>/dev/null; then
+    say "官方核心服务：身份和完整性验证通过"
+    say "核心版本：$(plist_value CFBundleShortVersionString "$SOURCE_APP/Contents/Info.plist")"
+  else
+    say "官方核心服务：未安装或验证失败"
+  fi
+  if [ -f "$CONFIG_PATH" ]; then
+    say "配置文件：存在（秘密值未显示）"
+    say "配置权限：$(stat -f '%Su:%Sg %Lp' "$CONFIG_PATH")"
+    if ! /usr/bin/jq -e 'type == "object"' "$CONFIG_PATH" >/dev/null 2>&1; then
+      say "配置内容：当前终端受 macOS 隐私保护，无法读取；未将其误判为未配置"
+    else
+      if json_field_is_set token; then say "访问密钥：已设置（已隐藏）"; else say "访问密钥：未设置"; fi
+      if /usr/bin/jq -e '.remote_management == true' "$CONFIG_PATH" >/dev/null 2>&1; then say "Remote V2：已启用"; else say "Remote V2：未启用"; fi
+      if json_field_is_set remote_management_key; then say "Remote V2 密钥：已设置（已隐藏）"; else say "Remote V2 密钥：未设置"; fi
+      local rescue_id
+      rescue_id="$(rescue_tunnel_id)"
+      if [ -n "$rescue_id" ] && config_contains_tunnel "$rescue_id"; then
+        say "隧道冲突检查：危险——自动启动列表包含救援隧道"
+      else
+        say "隧道冲突检查：未发现与救援隧道重复"
+      fi
+    fi
+  else
+    say "配置文件：不存在；需要先通过官方 GUI 初始化"
+  fi
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    say "实验服务：已加载"
+  elif [ -f "$PLIST_PATH" ]; then
+    say "实验服务：已安装但未加载"
+  else
+    say "实验服务：未安装"
+  fi
+}
+
+create_plist() {
+  local destination="$1"
+  /usr/bin/plutil -create xml1 "$destination"
+  /usr/libexec/PlistBuddy -c "Add :Label string $LABEL" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :ProgramArguments array" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :ProgramArguments:0 string $INSTALLED_BIN" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :ProgramArguments:1 string --daemon" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :UserName string $TARGET_USER" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :GroupName string $TARGET_GROUP" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :WorkingDirectory string $RUNTIME_CONFIG_ROOT" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:HOME string $RUNTIME_HOME" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :RunAtLoad bool true" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :KeepAlive dict" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :KeepAlive:SuccessfulExit bool false" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :ThrottleInterval integer 30" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :ProcessType string Background" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :StandardOutPath string $LOG_PATH" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :StandardErrorPath string $LOG_PATH" "$destination"
+  /usr/libexec/PlistBuddy -c "Add :AbandonProcessGroup bool false" "$destination"
+  /usr/bin/plutil -lint "$destination" >/dev/null
+}
+
+render_plist() {
+  resolve_target_user
+  local temporary_plist
+  temporary_plist="$(/usr/bin/mktemp "/tmp/$LABEL.preview.XXXXXX")"
+  create_plist "$temporary_plist"
+  /usr/bin/plutil -convert xml1 -o - "$temporary_plist"
+  /bin/rm -f "$temporary_plist"
+}
+
+install_service() {
+  require_root
+  resolve_target_user
+  validate_source_app
+  check_config
+  official_gui_or_core_running && fail "官方 SakuraLauncher 或核心服务仍在运行；请先从菜单栏彻底退出启动器"
+  [ ! -e "$INSTALLED_APP" ] || fail "实验核心已存在；请先运行 uninstall，或人工审查后升级"
+  [ ! -e "$PLIST_PATH" ] || fail "实验 plist 已存在：$PLIST_PATH"
+
+  /usr/bin/install -d -o root -g wheel -m 755 "$INSTALL_ROOT"
+  /usr/bin/ditto "$SOURCE_APP" "$INSTALLED_APP"
+  /usr/sbin/chown -R root:wheel "$INSTALLED_APP"
+  verify_service_integrity "$INSTALLED_APP" || fail "复制后的核心服务完整性验证失败"
+  prepare_daemon_copy "$INSTALLED_APP"
+
+  # LaunchDaemons may not be allowed to traverse another app's privacy-protected
+  # container. Keep a private runtime copy, as a Linux headless installation does.
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_USER_HOME"
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_CONFIG_ROOT"
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_GROUP_CACHE"
+  /usr/sbin/chown -R "$TARGET_USER:$TARGET_GROUP" "$RUNTIME_USER_HOME"
+  /usr/bin/install -o "$TARGET_USER" -g "$TARGET_GROUP" -m 600 "$CONFIG_PATH" "$RUNTIME_CONFIG_PATH"
+
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 750 "$LOG_ROOT"
+  /usr/bin/touch "$LOG_PATH"
+  /usr/sbin/chown "$TARGET_USER:$TARGET_GROUP" "$LOG_PATH"
+  /bin/chmod 640 "$LOG_PATH"
+
+  local temporary_plist
+  temporary_plist="$(/usr/bin/mktemp "/tmp/$LABEL.XXXXXX")"
+  create_plist "$temporary_plist"
+  /usr/bin/install -o root -g wheel -m 644 "$temporary_plist" "$PLIST_PATH"
+  /bin/rm -f "$temporary_plist"
+
+  say "安装完成，但尚未启动。"
+  say "配置已安全复制到无头服务目录（秘密值未显示）。"
+  say "请先运行 doctor 审查，再显式执行：sudo $0 start"
+  say "SSH 救援 daemon 未被修改。"
+}
+
+repair_service() {
+  require_root
+  resolve_target_user
+  [ -d "$INSTALLED_APP" ] || fail "实验核心尚未安装"
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout "system/$LABEL"
+  fi
+  prepare_daemon_copy "$INSTALLED_APP"
+  /usr/sbin/chown -R root:wheel "$INSTALLED_APP"
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_USER_HOME"
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_CONFIG_ROOT"
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_GROUP_CACHE"
+  /usr/sbin/chown -R "$TARGET_USER:$TARGET_GROUP" "$RUNTIME_USER_HOME"
+  if [ ! -f "$RUNTIME_CONFIG_PATH" ]; then
+    if [ -f "$PREVIOUS_RUNTIME_CONFIG_PATH" ]; then
+      /usr/bin/install -o "$TARGET_USER" -g "$TARGET_GROUP" -m 600 "$PREVIOUS_RUNTIME_CONFIG_PATH" "$RUNTIME_CONFIG_PATH"
+    elif [ -f "$LEGACY_RUNTIME_CONFIG_PATH" ]; then
+      /usr/bin/install -o "$TARGET_USER" -g "$TARGET_GROUP" -m 600 "$LEGACY_RUNTIME_CONFIG_PATH" "$RUNTIME_CONFIG_PATH"
+    else
+      fail "找不到已安装的运行配置"
+    fi
+  fi
+  local temporary_plist
+  temporary_plist="$(/usr/bin/mktemp "/tmp/$LABEL.repair.XXXXXX")"
+  create_plist "$temporary_plist"
+  /usr/bin/install -o root -g wheel -m 644 "$temporary_plist" "$PLIST_PATH"
+  /bin/rm -f "$temporary_plist"
+  say "已修复无头核心的 LaunchDaemon 沙箱兼容性和运行环境；服务保持停止。"
+  say "官方 SakuraLauncher 和 SSH 救援 daemon 均未修改。"
+}
+
+sync_config() {
+  require_root
+  resolve_target_user
+  [ -d "$INSTALLED_APP" ] || fail "实验核心尚未安装"
+  check_config
+  official_gui_or_core_running && fail "官方 SakuraLauncher 或核心服务仍在运行；请先彻底退出"
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout "system/$LABEL"
+  fi
+  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_CONFIG_ROOT"
+  /usr/bin/install -o "$TARGET_USER" -g "$TARGET_GROUP" -m 600 "$CONFIG_PATH" "$RUNTIME_CONFIG_PATH"
+  say "官方配置已同步到无头服务（秘密值未显示）；服务保持停止。"
+  say "确认无误后执行：sudo $0 start"
+}
+
+retire_legacy() {
+  require_root
+  [ -f "$RESCUE_PLIST" ] || fail "未找到旧救援 plist：$RESCUE_PLIST"
+  [ "$(plist_value Label "$RESCUE_PLIST")" = "$RESCUE_LABEL" ] || fail "旧救援 plist 的 Label 不符合预期"
+  [ "$(plist_value ProgramArguments.0 "$RESCUE_PLIST")" = "$LEGACY_BIN" ] || fail "旧救援程序路径不符合预期，拒绝自动归档"
+
+  if launchctl print "system/$RESCUE_LABEL" >/dev/null 2>&1; then
+    launchctl bootout "system/$RESCUE_LABEL"
+  fi
+  launchctl disable "system/$RESCUE_LABEL"
+
+  local archive references
+  archive="/Users/Shared/SakuraFrpLegacy-Retired-$(date '+%Y%m%d-%H%M%S')"
+  /usr/bin/install -d -o root -g wheel -m 700 "$archive"
+  /bin/mv "$RESCUE_PLIST" "$archive/"
+  /bin/chmod 600 "$archive/$(/usr/bin/basename "$RESCUE_PLIST")"
+
+  references="$(/usr/bin/grep -RFsl "$LEGACY_BIN" /Library/LaunchDaemons /Library/LaunchAgents /Users/*/Library/LaunchAgents 2>/dev/null || true)"
+  if [ -z "$references" ] && [ -f "$LEGACY_BIN" ]; then
+    /bin/mv "$LEGACY_BIN" "$archive/"
+    /bin/chmod 700 "$archive/$(/usr/bin/basename "$LEGACY_BIN")"
+  fi
+  if [ -f "$LEGACY_LOG" ]; then
+    /bin/mv "$LEGACY_LOG" "$archive/"
+    /bin/chmod 600 "$archive/$(/usr/bin/basename "$LEGACY_LOG")"
+  fi
+  say "旧 natfrpc 救援链路已停止、持久禁用并归档。"
+  say "归档目录（仅 root 可读）：$archive"
+  say "新无头服务未被停止；它会自动接管已配置的隧道。"
+}
+
+start_service() {
+  require_root
+  resolve_target_user
+  [ -f "$PLIST_PATH" ] || fail "实验服务尚未安装"
+  local CONFIG_PATH="$RUNTIME_CONFIG_PATH"
+  check_config
+  official_gui_or_core_running && fail "官方 SakuraLauncher 或核心服务仍在运行；拒绝同时启动第二个核心服务"
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    launchctl kickstart -k "system/$LABEL"
+  else
+    launchctl bootstrap system "$PLIST_PATH"
+  fi
+  sleep 2
+  launchctl print "system/$LABEL" | sed -n '1,100p'
+}
+
+stop_service() {
+  require_root
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout "system/$LABEL"
+    say "实验服务已停止；SSH 救援 daemon 未受影响。"
+  else
+    say "实验服务未加载。"
+  fi
+}
+
+status_service() {
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    launchctl print "system/$LABEL" | sed -n '1,140p'
+  else
+    say "实验服务未加载。"
+    exit 3
+  fi
+}
+
+show_logs() {
+  resolve_target_user
+  local internal_log
+  internal_log="$RUNTIME_CONFIG_ROOT/Logs/natfrp-service.$(/bin/date '+%Y%m%d').log"
+  if [ -f "$internal_log" ]; then
+    /usr/bin/tail -n 100 -f "$internal_log"
+  elif [ -f "$LOG_PATH" ]; then
+    /usr/bin/tail -n 100 -f "$LOG_PATH"
+  else
+    fail "日志尚未生成"
+  fi
+}
+
+uninstall_service() {
+  require_root
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout "system/$LABEL"
+  fi
+  local archive
+  archive="/Users/Shared/SakuraFrpHeadless-Uninstalled-$(date '+%Y%m%d-%H%M%S')"
+  /usr/bin/install -d -o root -g wheel -m 700 "$archive"
+  if [ -e "$INSTALLED_APP" ]; then /bin/mv "$INSTALLED_APP" "$archive/"; fi
+  if [ -e "$PLIST_PATH" ]; then /bin/mv "$PLIST_PATH" "$archive/"; fi
+  if [ -e "$LOG_ROOT" ]; then /bin/mv "$LOG_ROOT" "$archive/"; fi
+  if [ -e "$RUNTIME_ROOT" ]; then /bin/mv "$RUNTIME_ROOT" "$archive/"; fi
+  say "实验服务已卸载，文件可从以下位置恢复：$archive"
+  say "用户配置和 SSH 救援 daemon 均未修改。"
+}
+
+require_macos
+command="${1:-}"
+case "$command" in
+  doctor) doctor ;;
+  render-plist) render_plist ;;
+  install) install_service ;;
+  repair) repair_service ;;
+  sync-config) sync_config ;;
+  retire-legacy) retire_legacy ;;
+  start) start_service ;;
+  stop) stop_service ;;
+  status) status_service ;;
+  logs) show_logs ;;
+  uninstall) uninstall_service ;;
+  -h|--help|help|'') usage ;;
+  *) usage >&2; exit 2 ;;
+esac
