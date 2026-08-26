@@ -1,0 +1,12 @@
+.DS_Store
+._*
+*.app
+natfrp-service
+natfrpc
+frpc
+config.json
+config.json.*
+*.log
+*.pid
+*.sock
+*.zip
