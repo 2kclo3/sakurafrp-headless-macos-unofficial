@@ -1,6 +1,10 @@
 # SakuraFrp Headless for macOS
 
-这是一个非官方的 macOS 无头宿主，用系统 `LaunchDaemon` 在无需登录桌面的情况下运行 SakuraFrp 官方 `natfrp-service.app`。
+让 Mac 重启后即可连接 SakuraFrp 隧道，无需先登录桌面。本工具通过系统 LaunchDaemon 运行 SakuraFrp 核心，日常可通过 Remote Management V2 管理隧道。
+
+**[下载 v1.1.0](https://github.com/2kclo3/sakurafrp-headless-macos-unofficial/releases/tag/v1.1.0)** · [首次安装](#使用前准备) · [从核心 3.1.8 升级](#升级现有-apple-silicon-服务)
+
+从发布页下载 `sakurafrp-headless-macos-v1.1.0.zip`，完整解压后在终端进入脚本所在目录。发布包提供管理脚本和文档，核心程序取自用户自行下载的官方 SakuraLauncher。
 
 > [!IMPORTANT]
 > 本项目与 SakuraFrp、iDea Leaper / Idea Leaper Innovation Inc. 或 NYA Labs LLC
@@ -25,18 +29,18 @@ GitHub 源码仓库和 Release 只应包含本项目脚本与文档，不得加�
 - [极客用户相关说明](https://doc.natfrp.com/geek.html) 允许高级用户自行实现启动器，并列出了第三方启动器项目。
 - 使用 SakuraFrp 服务仍须遵守其最新的[服务条款](https://www.natfrp.com/policy/tos)和内容策略。
 
-## 当前验证基线
+## 已验证的版本
 
-- 实机验证：macOS 27.0、Apple Silicon、重启后未登录即可上线
-- 其他 macOS 版本和 Intel：尚未实机验证
-- SakuraLauncher：3.2.0
-- natfrp-service：3.1.8
-- frpc：0.51.0-sakura-14
-- 官方签名 Team ID：`C78T4CMK47`
+| Apple Silicon 实机测试 | 核心服务 | frpc | 验证结果 |
+| --- | --- | --- | --- |
+| v1.1.0 就地升级 | 3.1.8 → 3.1.9 | 0.51.0-sakura-15.1 | 新核心运行、隧道启动、Remote V2 连接成功 |
+| 首次安装与冷启动（macOS 27.0） | 3.1.8 | 0.51.0-sakura-14 | 重启后停在登录界面，服务和隧道自动上线 |
+
+两份官方启动器均标为 3.2.0，判断是否需要升级请看「核心服务」版本。Intel Mac 尚未实机验证。
 
 ## 升级现有 Apple Silicon 服务
 
-v1.1.0 支持把运行中的 3.1.8 升到 3.1.9，搭配 frpc 0.51.0-sakura-15.1。已在实机确认升级后核心运行、隧道启动和 Remote V2 连接成功。上面的重启测试记录对应 3.1.8。
+如果无头服务已经运行核心 3.1.9，可以跳过本节。运行 3.1.8 的用户请在 Mac 旁操作，切换核心时 SSH 会短暂断开。
 
 解压完整的项目发布包，在 Mac 本机终端进入脚本目录。打开从 SakuraFrp 官网下载的 Apple Silicon DMG，再执行：
 
@@ -108,6 +112,14 @@ sudo bash ./sakurafrp-headless rollback
 ```bash
 sudo ./sakurafrp-headless install
 ```
+
+安装成功后，启动服务并查看状态：
+
+```bash
+sudo ./sakurafrp-headless start && ./sakurafrp-headless status
+```
+
+在 Remote V2 确认设备上线后，从外网新建连接测试隧道。
 
 安装时会把配置以 `600` 权限复制到无头服务自己的私有目录。LaunchDaemon
 之后不会继续依赖受 macOS 隐私保护的 SakuraLauncher 容器目录。
