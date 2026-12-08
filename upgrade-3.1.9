@@ -1,0 +1,124 @@
+#!/bin/bash
+# Local migration for the existing Apple Silicon 3.1.8 installation.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+root='/Library/Application Support/SakuraFrpHeadless'
+live="$root/natfrp-service.app"
+label=com.natfrp.service.headless
+job="system/$label"
+plist="/Library/LaunchDaemons/$label.plist"
+launcher=${2:-/Volumes/SakuraFrp 启动器 (Apple Silicon)/SakuraLauncher.app}
+core="$launcher/Contents/MacOS/natfrp-service.app"
+requirement='anchor apple generic and certificate leaf[subject.OU] = "C78T4CMK47"'
+stop_with() { echo "$*" >&2; exit 1; }
+field() { /usr/libexec/PlistBuddy -c "Print :$2" "$1"; }
+version() { field "$1/Contents/Info.plist" CFBundleShortVersionString; }
+verify() { codesign --verify --deep --strict -R="$requirement" "$1"; }
+pid_now() { launchctl print "$job" 2>/dev/null | awk '$1=="pid" && $2=="=" {print $3}'; }
+
+mode=${1:-check}
+case "$mode" in check|apply|rollback) ;; *) stop_with '用法：check / apply / rollback' ;; esac
+[[ $# -le 2 && ( $mode != rollback || $# == 1 ) ]] || stop_with '用法：check [app] / apply [app] / rollback'
+[[ $(uname -m) == arm64 && -f "$plist" ]] || stop_with '需要已安装的 Apple Silicon 无头服务'
+[[ $(field "$plist" ProgramArguments:0) == "$live/Contents/MacOS/natfrp-service" ]] || stop_with '服务路径不同'
+account=$(field "$plist" UserName)
+[[ $(id -u "$account") -ge 500 ]] || stop_with '服务账户异常'
+cfg="$(field "$plist" WorkingDirectory)/config.json"
+backup="$root/backup-before-3.1.9"
+if [[ $mode != rollback ]]; then
+  [[ $(version "$live") == 3.1.8 && $(version "$core") == 3.1.9 ]] || stop_with '需要当前核心 3.1.8 和磁盘映像中的 3.1.9'
+  verify "$launcher" && verify "$core" || stop_with '官方签名验证失败，已在停服前退出'
+  [[ $(field "$core/Contents/Info.plist" CFBundleIdentifier) == com.natfrp.launcher &&
+     $(field "$core/Contents/Info.plist" CFBundleExecutable) == natfrp-service ]] || stop_with '核心身份不符'
+  if [[ $mode == check ]]; then echo '新版来源和版本检查通过'; exit 0; fi
+fi
+[[ $EUID == 0 ]] || stop_with '请在 Mac 本机终端用 sudo 执行切换'
+[[ -z ${SSH_CONNECTION:-} && -z ${SSH_TTY:-} ]] || stop_with '请从 Mac 本机终端执行'
+lock="$root/.upgrade-lock"
+mkdir "$lock" || stop_with '另一次升级正在执行，或上次操作中断；请先检查'
+trap 'rmdir "$lock"' EXIT
+archive_backup() {
+  local archive
+  archive=$(mktemp -d "$root/.past-upgrade.XXXXXX") || return 1
+  mv "$backup" "$archive/" || return 1
+  echo "已归档本次备份：$archive"
+}
+restore() {
+  if launchctl print "$job" >/dev/null 2>&1; then launchctl bootout "$job" || return 1; fi
+  if [[ -d "$backup/old.app" ]]; then
+    if [[ -d "$live" ]]; then
+      local replaced
+      replaced=$(mktemp -d "$backup/replaced.XXXXXX") || return 1
+      mv "$live" "$replaced/" || return 1
+    fi
+    ditto "$backup/old.app" "$live" || return 1
+  fi
+  # Restore as the daemon account, without privileged writes into its directory.
+  sudo -u "$account" /bin/bash -c 'set -eu; t=$(mktemp "$(dirname "$1")/.config-restore.XXXXXX"); cat > "$t"; mv -f "$t" "$1"' _ "$cfg" < "$backup/config.json" || return 1
+  launchctl bootstrap system "$plist" || return 1
+  sleep 3
+  [[ -n $(pid_now) ]] || return 1
+  archive_backup
+}
+if [[ $mode == rollback ]]; then
+  [[ -d "$backup/old.app" && -s "$backup/config.json" ]] || stop_with '没有可用的升级备份'
+  restore
+  echo '已恢复旧核心与升级前配置，并重新加载服务'
+  exit 0
+fi
+[[ -n $(pid_now) ]] || stop_with '需要正在运行的旧服务'
+if [[ -d "$backup" && ! -e "$backup/old.app" ]]; then
+  # Older helper consumed old.app on rollback and left this directory behind.
+  archive_backup
+fi
+[[ ! -e "$backup" ]] || stop_with '检测到仍可恢复的升级备份，请先检查'
+stage=$(mktemp -d "$root/.candidate.XXXXXX")
+new="$stage/natfrp-service.app"
+ditto "$core" "$new"
+chown -Rh root:wheel "$new"
+verify "$new"
+# The DMG may store owner-only directory modes; the service runs as a normal user.
+chmod -R a+rX,go-w "$new"
+xattr -cr "$new"
+codesign --force --deep --sign - "$new"
+codesign --verify --deep --strict "$new"
+if codesign -d --entitlements :- "$new" 2>&1 | grep 'com.apple.security.app-sandbox' >/dev/null; then stop_with '候选核心仍带有沙箱权限'; fi
+chmod 755 "$stage"
+sudo -u "$account" test -x "$new/Contents/MacOS/natfrp-service"
+[[ $(sudo -u "$account" "$new/Contents/MacOS/frpc" -v) == 0.51.0-sakura-15.1 ]] || stop_with 'frpc 版本不符'
+sudo -u "$account" jq -e 'type == "object"' "$cfg" >/dev/null
+mv "$stage" "$backup"
+chmod 700 "$backup"
+stopped=0
+on_exit() {
+  rc=$?
+  trap - EXIT
+  if [[ $stopped == 1 ]]; then
+    echo '切换失败，尝试恢复旧服务' >&2
+    if [[ -s "$backup/config.json" ]]; then
+      restore || echo "自动恢复失败，请在本机检查 $backup" >&2
+    else
+      launchctl bootstrap system "$plist" || echo '请在本机检查旧服务状态' >&2
+    fi
+  fi
+  rmdir "$lock"
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 1' HUP INT TERM
+launchctl bootout "$job"
+stopped=1
+sudo -u "$account" cat "$cfg" > "$backup/config.tmp"
+jq -e 'type == "object"' "$backup/config.tmp" >/dev/null
+mv "$backup/config.tmp" "$backup/config.json"
+mv "$live" "$backup/old.app"
+mv "$backup/natfrp-service.app" "$live"
+launchctl bootstrap system "$plist"
+sleep 3
+first=$(pid_now)
+[[ -n "$first" ]]
+sleep 8
+[[ $(pid_now) == "$first" ]]
+stopped=0
+echo '3.1.9 已启动。请从另一台设备检查 Remote V2，再新建一次 SSH 连接。'

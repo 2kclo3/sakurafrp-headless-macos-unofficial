@@ -47,6 +47,9 @@ usage() {
   doctor      只读检查官方核心、配置、救援链路和实验服务
   render-plist 输出将要安装的 LaunchDaemon plist，便于审计
   install     安装实验服务，但不启动
+  upgrade-check [app]  检查 3.1.8 → 3.1.9 升级来源
+  upgrade [app]        保留运行配置，从官方启动器升级核心
+  rollback             恢复升级前的核心和配置
   repair      停止并修复已安装副本的 daemon 沙箱兼容性
   sync-config 从已退出的官方启动器同步配置，服务保持停止
   retire-legacy 停用并可恢复地归档旧 natfrpc 救援链路
@@ -260,8 +263,6 @@ create_plist() {
   /usr/libexec/PlistBuddy -c "Add :KeepAlive:SuccessfulExit bool false" "$destination"
   /usr/libexec/PlistBuddy -c "Add :ThrottleInterval integer 30" "$destination"
   /usr/libexec/PlistBuddy -c "Add :ProcessType string Background" "$destination"
-  /usr/libexec/PlistBuddy -c "Add :StandardOutPath string $LOG_PATH" "$destination"
-  /usr/libexec/PlistBuddy -c "Add :StandardErrorPath string $LOG_PATH" "$destination"
   /usr/libexec/PlistBuddy -c "Add :AbandonProcessGroup bool false" "$destination"
   /usr/bin/plutil -lint "$destination" >/dev/null
 }
@@ -297,11 +298,6 @@ install_service() {
   /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 700 "$RUNTIME_GROUP_CACHE"
   /usr/sbin/chown -R "$TARGET_USER:$TARGET_GROUP" "$RUNTIME_USER_HOME"
   /usr/bin/install -o "$TARGET_USER" -g "$TARGET_GROUP" -m 600 "$CONFIG_PATH" "$RUNTIME_CONFIG_PATH"
-
-  /usr/bin/install -d -o "$TARGET_USER" -g "$TARGET_GROUP" -m 750 "$LOG_ROOT"
-  /usr/bin/touch "$LOG_PATH"
-  /usr/sbin/chown "$TARGET_USER:$TARGET_GROUP" "$LOG_PATH"
-  /bin/chmod 640 "$LOG_PATH"
 
   local temporary_plist
   temporary_plist="$(/usr/bin/mktemp "/tmp/$LABEL.XXXXXX")"
@@ -462,6 +458,11 @@ case "$command" in
   doctor) doctor ;;
   render-plist) render_plist ;;
   install) install_service ;;
+  upgrade-check|upgrade|rollback)
+    case "$command" in upgrade-check) action=check ;; upgrade) action=apply ;; rollback) action=rollback ;; esac
+    shift
+    exec /bin/bash "$(dirname "$0")/upgrade-3.1.9" "$action" "$@"
+    ;;
   repair) repair_service ;;
   sync-config) sync_config ;;
   retire-legacy) retire_legacy ;;

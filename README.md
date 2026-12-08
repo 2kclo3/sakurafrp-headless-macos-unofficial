@@ -34,6 +34,26 @@ GitHub 源码仓库和 Release 只应包含本项目脚本与文档，不得加�
 - frpc：0.51.0-sakura-14
 - 官方签名 Team ID：`C78T4CMK47`
 
+## 升级现有 Apple Silicon 服务
+
+v1.1.0 支持把运行中的 3.1.8 升到 3.1.9，搭配 frpc 0.51.0-sakura-15.1。已在实机确认升级后核心运行、隧道启动和 Remote V2 连接成功。上面的重启测试记录对应 3.1.8。
+
+解压完整的项目发布包，在 Mac 本机终端进入脚本目录。打开从 SakuraFrp 官网下载的 Apple Silicon DMG，再执行：
+
+```bash
+app='/Volumes/SakuraFrp 启动器 (Apple Silicon)/SakuraLauncher.app'
+bash ./sakurafrp-headless upgrade-check "$app" &&
+  sudo bash ./sakurafrp-headless upgrade "$app"
+```
+
+可按需替换 app 路径。升级工具验证官方签名和 Team ID，保留运行配置，短暂停服后替换核心。请在另一台设备上重新连接 Remote V2 并新建 SSH 连接。若需撤回，请在本机执行：
+
+```bash
+sudo bash ./sakurafrp-headless rollback
+```
+
+回滚会恢复升级前的配置，升级后在 Remote V2 做的设置将被覆盖。恢复成功后，工具会归档备份，再次升级可使用同一组命令。
+
 ## 安全设计
 
 - 默认命令不修改旧 `/Library/LaunchDaemons/com.sakurafrp.daemon.plist`；只有用户显式执行 `retire-legacy` 才会将其停用并归档。
@@ -190,7 +210,6 @@ sudo ./sakurafrp-headless stop
 /Library/Application Support/SakuraFrpHeadless/natfrp-service.app
 /Library/NatFrp/UserHome/
 /Library/LaunchDaemons/com.natfrp.service.headless.plist
-/Library/Logs/SakuraFrpHeadless/
 ```
 
-运行配置保存在 `/Library/NatFrp/UserHome` 的私有沙箱形状目录中，所有秘密配置文件权限均为 `600`。
+运行配置和服务自身的日志保存在 `/Library/NatFrp/UserHome` 的私有沙箱形状目录中，所有秘密配置文件权限均为 `600`。LaunchDaemon 不配置额外的标准输出日志路径，避免系统更新清理 `/Library/Logs` 下的自定义目录后阻止服务启动。
